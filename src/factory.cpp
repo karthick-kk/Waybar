@@ -71,6 +71,7 @@
 #include "modules/cpu_usage.hpp"
 #include "modules/load.hpp"
 #endif
+#include "modules/ampere/ampere.hpp"
 #include "modules/idle_inhibitor.hpp"
 #if defined(HAVE_MEMORY_LINUX) || defined(HAVE_MEMORY_BSD)
 #include "modules/memory.hpp"
@@ -307,6 +308,9 @@ waybar::AModule* waybar::Factory::makeModule(const std::string& name,
 #endif
     if (ref == "idle_inhibitor") {
       return new waybar::modules::IdleInhibitor(id, bar_, config_[name]);
+    }
+    if (ref == "ampere") {
+      return new waybar::modules::Ampere(id, config_[name]);
     }
 #if defined(HAVE_MEMORY_LINUX) || defined(HAVE_MEMORY_BSD)
     if (ref == "memory") {

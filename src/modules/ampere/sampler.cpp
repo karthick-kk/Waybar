@@ -1,5 +1,6 @@
 #include "modules/ampere/sampler.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <fstream>
 #include <sstream>

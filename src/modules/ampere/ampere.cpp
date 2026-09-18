@@ -1,0 +1,119 @@
+#include "modules/ampere/ampere.hpp"
+
+#include <cairo.h>
+#include <cmath>
+#include <chrono>
+
+#include "modules/ampere/renderer.h"
+
+namespace waybar::modules {
+
+Ampere::Ampere(const std::string& id, const Json::Value& config)
+    : AModule(config, "ampere", id, false, false),
+      sampler_(std::make_unique<ampere::Sampler>()) {
+  box_.set_name("ampere-box");
+  box_.get_style_context()->add_class("ampere-box");
+
+  // gtkmm-3 Gtk::DrawingArea has no size-taking ctor — the tree's pattern
+  // (AGraph) is default-construct + set_size_request.
+  cpuArea_.set_size_request(50, 30);
+  memArea_.set_size_request(50, 30);
+  thermoArea_.set_size_request(43, 30);
+  for (auto* area : {&cpuArea_, &memArea_, &thermoArea_}) {
+    area->set_halign(Gtk::ALIGN_CENTER);
+    area->set_valign(Gtk::ALIGN_CENTER);
+  }
+  box_.pack_start(cpuArea_, false, false, 2);
+  box_.pack_start(memArea_, false, false, 2);
+  box_.pack_start(thermoArea_, false, false, 2);
+  event_box_.add(box_);
+
+  cpuArea_.signal_draw().connect([this](const Cairo::RefPtr<Cairo::Context>& cr) -> bool {
+    return onDrawGauge(cr, cpuArea_, cpuLevel_);
+  });
+  memArea_.signal_draw().connect([this](const Cairo::RefPtr<Cairo::Context>& cr) -> bool {
+    return onDrawGauge(cr, memArea_, memLevel_);
+  });
+  thermoArea_.signal_draw().connect([this](const Cairo::RefPtr<Cairo::Context>& cr) -> bool {
+    return onDrawThermo(cr);
+  });
+
+  thread_ = [this] {
+    sampler_->cpuPct();  // prime baseline on first cycle
+    for (;;) {
+      const double cpu = sampler_->cpuPct();
+      const double mem = sampler_->memPct();
+      const ampere::TempReading t = sampler_->temp();
+      {
+        std::lock_guard<std::mutex> lock(targetMutex_);
+        cpuTarget_ = cpu / 100.0;
+        memTarget_ = mem / 100.0;
+        if (t.ok) {
+          const double lo = 30.0;
+          double lvl = (t.celsius - lo) / (t.maxC - lo);
+          if (lvl < 0) lvl = 0;
+          if (lvl > 1) lvl = 1;
+          thermoTarget_ = lvl;
+          thermoTemp_ = t.celsius;
+          thermoMax_ = t.maxC;
+        }
+      }
+      dp.emit();
+      thread_.sleep_for(std::chrono::milliseconds(500));
+    }
+  };
+
+  animConn_ =
+      Glib::signal_timeout().connect([this] { ease(); return true; }, 33);
+}
+
+bool Ampere::onDrawGauge(const Cairo::RefPtr<Cairo::Context>& context, Gtk::DrawingArea& area,
+                         double level) {
+  // gtkmm hands us an already-scaled, owned cairo context — never cairo_destroy it.
+  ampere_draw_gauge(context->cobj(), area.get_allocated_width(), area.get_allocated_height(),
+                    level, &area == &cpuArea_ ? "CPU" : "MEM");
+  return true;
+}
+
+bool Ampere::onDrawThermo(const Cairo::RefPtr<Cairo::Context>& context) {
+  double temp = -1.0, maxC = 100.0;
+  {
+    std::lock_guard<std::mutex> lock(targetMutex_);
+    temp = thermoTemp_;
+    maxC = thermoMax_;
+  }
+  ampere_draw_thermo(context->cobj(), thermoArea_.get_allocated_width(),
+                     thermoArea_.get_allocated_height(), thermoLevel_, temp, maxC);
+  return true;
+}
+
+void Ampere::ease() {
+  double tCpu, tMem;
+  std::optional<double> tThermo;
+  double temp = -1.0;
+  {
+    std::lock_guard<std::mutex> lock(targetMutex_);
+    tCpu = cpuTarget_;
+    tMem = memTarget_;
+    tThermo = thermoTarget_;
+    temp = thermoTemp_;
+  }
+  auto step = [](double& cur, double target) -> bool {
+    if (cur == target) return false;
+    double next = cur + (target - cur) * 0.18;
+    if (std::fabs(target - next) < 0.002) next = target;
+    if (next == cur) return false;
+    cur = next;
+    return true;
+  };
+  if (step(cpuLevel_, tCpu)) cpuArea_.queue_draw();
+  if (step(memLevel_, tMem)) memArea_.queue_draw();
+  if (tThermo.has_value() && step(thermoLevel_, tThermo.value())) thermoArea_.queue_draw();
+  // Readout can change while the level is flat (e.g. same fraction, new integer °C)
+  if (temp >= 0 && temp != lastRenderedTemp_) {
+    lastRenderedTemp_ = temp;
+    thermoArea_.queue_draw();
+  }
+}
+
+}  // namespace waybar::modules
