@@ -10,7 +10,6 @@
 #define GAUGE_YELLOW  0.8980, 0.6471, 0.0392 /* #E5A50A */
 #define GAUGE_RED     0.6471, 0.1137, 0.1765 /* #A51D2D */
 #define NEEDLE_RGBA   1.0, 1.0, 1.0, 1.0
-#define TICK_RGBA     0.8118, 0.8118, 0.8118 /* #cfcfcf */
 #define LABEL_RGBA    0.9098, 0.9098, 0.9098 /* #e8e8e8 */
 #define HALO_RGBA     0.0470, 0.0470, 0.0627, 0.6
 #define PIVOT_RGBA    0.8627, 0.8627, 0.8627 /* #dcdcdc */
@@ -51,24 +50,6 @@ void ampere_draw_gauge(cairo_t *cr, int w, int h, double level, const char *labe
               GAUGE_YELLOW);
   stroke_zone(cr, cx, py, radius, M_PI + 0.87 * M_PI, M_PI + 1.0 * M_PI,
               GAUGE_RED);
-
-  /* Ticks: 11 marks */
-  {
-    const double r0v = radius - arc_width - 2;
-    const double r1v = radius - arc_width - 6;
-    for (int i = 0; i <= 10; i++) {
-      const double f = i / 10.0;
-      const int major = (i % 5 == 0);
-      const double a = M_PI + f * M_PI;
-      const double ra = major ? r0v - 1 : r0v;
-      const double rb = r1v + 1;
-      cairo_set_source_rgb(cr, TICK_RGBA);
-      cairo_set_line_width(cr, major ? 1.6 : 1.0);
-      cairo_move_to(cr, cx + ra * cos(a), py + ra * sin(a));
-      cairo_line_to(cr, cx + rb * cos(a), py + rb * sin(a));
-      cairo_stroke(cr);
-    }
-  }
 
   /* Label centered just above the pivot, with a dark halo so it reads
    * against the pill. Drawn BEFORE the needle so the needle stays crisp
@@ -133,18 +114,6 @@ void ampere_draw_thermo(cairo_t *cr, int w, int h, double level, double temp_c,
   stroke_zone(cr, cx, cy, r, a0, green_end, GAUGE_GREEN);
   stroke_zone(cr, cx, cy, r, green_end, yellow_end, GAUGE_YELLOW);
   stroke_zone(cr, cx, cy, r, yellow_end, a0 + span, GAUGE_RED);
-
-  /* Ticks: 5 marks */
-  const double r0 = r - arc_width - 1;
-  const double r1 = fmax(1.5, r - arc_width - 4.5);
-  for (int i = 0; i < 5; i++) {
-    const double a = a0 + (i / 4.0) * span;
-    cairo_set_source_rgba(cr, TICK_RGBA, 0.8);
-    cairo_set_line_width(cr, 1.0);
-    cairo_move_to(cr, cx + r0 * cos(a), cy + r0 * sin(a));
-    cairo_line_to(cr, cx + r1 * cos(a), cy + r1 * sin(a));
-    cairo_stroke(cr);
-  }
 
   /* Needle — width factor 0.055, the ampere theme's needleWidth (same as the gauge) */
   const double nw = fmax(2.0, w * 0.055);
