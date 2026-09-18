@@ -11,8 +11,8 @@ namespace waybar::modules {
 Ampere::Ampere(const std::string& id, const Json::Value& config)
     : AModule(config, "ampere", id, false, false),
       sampler_(std::make_unique<ampere::Sampler>()) {
-  box_.set_name("ampere-box");
-  box_.get_style_context()->add_class("ampere-box");
+  box_.set_name("ampere");
+  box_.get_style_context()->add_class("ampere");
 
   // gtkmm-3 Gtk::DrawingArea has no size-taking ctor — the tree's pattern
   // (AGraph) is default-construct + set_size_request.
