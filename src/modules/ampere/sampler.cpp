@@ -5,6 +5,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace waybar::modules::ampere {
 
@@ -37,6 +38,81 @@ long meminfoField(const std::string& content, const std::string& key) {
   long v = 0;
   if (std::sscanf(content.c_str() + pos, "%ld", &v) != 1) return -1;
   return v;
+}
+
+struct Candidate {
+  std::string name;   // hwmon `name` or thermal `type` (fallback: path stem)
+  std::string label;  // hwmon `tempN_label` (fallback "tempN") or thermal `type`
+  std::string input;  // absolute millidegree file
+  std::string maxp;   // absolute tempN_max (hwmon only; empty for thermal)
+};
+
+std::string stemOf(const std::string& p) {
+  auto i = p.find_last_of('/');
+  return i == std::string::npos ? p : p.substr(i + 1);
+}
+
+std::string lowerCopy(const std::string& s) {
+  std::string o;
+  for (char c : s) o += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return o;
+}
+
+std::string upperCopy(const std::string& s) {
+  std::string o;
+  for (char c : s) o += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  return o;
+}
+
+// sensor.js defaultSensorId priority 1: /^package/i on the label (anchored, case-insensitive).
+bool labelIsPackage(const std::string& label) {
+  const std::string l = lowerCopy(label);
+  return l.size() >= 7 && l.compare(0, 7, "package") == 0;
+}
+
+// Faithful port of sensor.js listSensors(): hwmon temps (readable, hwmon0..31 x
+// temp1..16) in order, then thermal zones (0..63, present) in order.
+std::vector<Candidate> listSensors() {
+  std::vector<Candidate> out;
+  for (int hw = 0; hw < 32; hw++) {
+    char base[64];
+    std::snprintf(base, sizeof(base), "/sys/class/hwmon/hwmon%d", hw);
+    std::string name = readFile(std::string(base) + "/name");
+    while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) name.pop_back();
+    if (name.empty()) name = stemOf(base);
+    for (int n = 1; n <= 16; n++) {
+      char slot[96];
+      std::snprintf(slot, sizeof(slot), "%s/temp%d", base, n);
+      long val;
+      if (!readIntFile(std::string(slot) + "_input", val)) continue;
+      std::string label = readFile(std::string(slot) + "_label");
+      while (!label.empty() && (label.back() == '\n' || label.back() == '\r')) label.pop_back();
+      if (label.empty()) label = "temp" + std::to_string(n);
+      Candidate c;
+      c.name = name;
+      c.label = label;
+      c.input = std::string(slot) + "_input";
+      long mx;
+      if (readIntFile(std::string(slot) + "_max", mx) && mx > 0)
+        c.maxp = std::string(slot) + "_max";
+      out.push_back(std::move(c));
+    }
+  }
+  for (int z = 0; z < 64; z++) {
+    char slot[64];
+    std::snprintf(slot, sizeof(slot), "/sys/class/thermal/thermal_zone%d", z);
+    std::string type = readFile(std::string(slot) + "/type");
+    while (!type.empty() && (type.back() == '\n' || type.back() == '\r')) type.pop_back();
+    long val;
+    const bool present = !type.empty() || readIntFile(std::string(slot) + "/temp", val);
+    if (!present) continue;
+    Candidate c;
+    c.name = type.empty() ? stemOf(std::string(slot)) : type;
+    c.label = c.name;
+    c.input = std::string(slot) + "/temp";
+    out.push_back(std::move(c));
+  }
+  return out;
 }
 
 }  // namespace
@@ -97,64 +173,31 @@ double Sampler::memPct() {
 }
 
 void Sampler::resolveSensor() {
-  // hwmon pass
-  std::string pkg, tc, first;
-  auto setCandidate = [&](const std::string& slot, const std::string& which) {
-    // slot = "hwmonN/tempM"; which = "pkg" | "tc" | "first"
-    if (which == "pkg" && pkg.empty()) pkg = slot;
-    else if (which == "tc" && tc.empty()) tc = slot;
-    else if (which == "first" && first.empty()) first = slot;
-  };
-  for (int hw = 0; hw < 32; hw++) {
-    char base[64];
-    std::snprintf(base, sizeof(base), "/sys/class/hwmon/hwmon%d", hw);
-    std::string name = readFile(std::string(base) + "/name");
-    // trim trailing newline
-    while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) name.pop_back();
-    for (int n = 1; n <= 16; n++) {
-      char slot[96];
-      std::snprintf(slot, sizeof(slot), "%s/temp%d", base, n);
-      long val;
-      if (!readIntFile(std::string(slot) + "_input", val)) continue;
-      std::string label = readFile(std::string(slot) + "_label");
-      while (!label.empty() && (label.back() == '\n' || label.back() == '\r')) label.pop_back();
-      // case-insensitive "package" check (labels are "Package id 0")
-      std::string lower;
-      for (char c : label) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      if (name == "coretemp" && lower.find("package") != std::string::npos) {
-        setCandidate(slot, "pkg");
-      } else if (name == "TCPU") {
-        setCandidate(slot, "tc");
-      } else {
-        setCandidate(slot, "first");
-      }
-    }
-  }
-  std::string chosen = !pkg.empty() ? pkg : (!tc.empty() ? tc : first);
-  if (!chosen.empty()) {
-    tempInputPath_ = chosen + "_input";
-    if (readFile(chosen + "_max").size() > 1) tempMaxPath_ = chosen + "_max";
-    return;
-  }
-  // thermal zone fallback: prefer a zone of type "TCPU" (case-insensitive),
-  // else the first readable thermal_zoneN
-  std::string firstZone;
-  for (int z = 0; z < 64; z++) {
-    char slot[64];
-    std::snprintf(slot, sizeof(slot), "/sys/class/thermal/thermal_zone%d", z);
-    long val;
-    if (!readIntFile(std::string(slot) + "/temp", val)) continue;
-    if (firstZone.empty()) firstZone = slot;
-    std::string type = readFile(std::string(slot) + "/type");
-    while (!type.empty() && (type.back() == '\n' || type.back() == '\r')) type.pop_back();
-    std::string upper;
-    for (char c : type) upper += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    if (upper == "TCPU") {
-      tempInputPath_ = std::string(slot) + "/temp";
+  // Faithful port of sensor.js defaultSensorId: three priority finds over a
+  // COMBINED ordered sensor list (hwmon temps, then thermal zones).
+  const std::vector<Candidate> sensors = listSensors();
+
+  // 1) coretemp "Package id 0"  (/^package/i on the label)
+  for (const auto& c : sensors) {
+    if (c.name == "coretemp" && labelIsPackage(c.label)) {
+      tempInputPath_ = c.input;
+      tempMaxPath_ = c.maxp;
       return;
     }
   }
-  if (!firstZone.empty()) tempInputPath_ = firstZone + "/temp";
+  // 2) a TCPU sensor (name "TCPU", case-insensitive), anywhere in the list
+  for (const auto& c : sensors) {
+    if (upperCopy(c.name) == "TCPU") {
+      tempInputPath_ = c.input;
+      tempMaxPath_ = c.maxp;
+      return;
+    }
+  }
+  // 3) first sensor
+  if (!sensors.empty()) {
+    tempInputPath_ = sensors[0].input;
+    tempMaxPath_ = sensors[0].maxp;
+  }
 }
 
 TempReading Sampler::temp() const {
