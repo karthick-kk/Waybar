@@ -56,6 +56,8 @@ Ampere::Ampere(const std::string& id, const Json::Value& config)
           thermoTarget_ = lvl;
           thermoTemp_ = t.celsius;
           thermoMax_ = t.maxC;
+        } else {
+          thermoTemp_ = -1.0;
         }
       }
       dp.emit();
@@ -110,7 +112,7 @@ void Ampere::ease() {
   if (step(memLevel_, tMem)) memArea_.queue_draw();
   if (tThermo.has_value() && step(thermoLevel_, tThermo.value())) thermoArea_.queue_draw();
   // Readout can change while the level is flat (e.g. same fraction, new integer °C)
-  if (temp >= 0 && temp != lastRenderedTemp_) {
+  if (temp != lastRenderedTemp_) {
     lastRenderedTemp_ = temp;
     thermoArea_.queue_draw();
   }
