@@ -15,10 +15,12 @@ Ampere::Ampere(const std::string& id, const Json::Value& config)
   box_.get_style_context()->add_class("ampere");
 
   // gtkmm-3 Gtk::DrawingArea has no size-taking ctor — the tree's pattern
-  // (AGraph) is default-construct + set_size_request.
-  cpuArea_.set_size_request(50, 30);
-  memArea_.set_size_request(50, 30);
-  thermoArea_.set_size_request(43, 30);
+  // (AGraph) is default-construct + set_size_request. Sized so the whole pill
+  // (area height + 3px*2 padding + 1px*2 border = 30px) fits the 32px bar and
+  // the dials read as small as the neighboring tray/power icons.
+  cpuArea_.set_size_request(38, 22);
+  memArea_.set_size_request(38, 22);
+  thermoArea_.set_size_request(33, 22);
   for (auto* area : {&cpuArea_, &memArea_, &thermoArea_}) {
     area->set_halign(Gtk::ALIGN_CENTER);
     area->set_valign(Gtk::ALIGN_CENTER);
