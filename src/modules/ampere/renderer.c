@@ -69,6 +69,24 @@ void ampere_draw_gauge(cairo_t *cr, int w, int h, double level, const char *labe
   cairo_move_to(cr, lx, ly);
   cairo_show_text(cr, label);
 
+  /* "L" / "H" at the low / high ends of the scale (where the ticks used to
+   * be), centered on the inner radius at the 0 / 1 angles. */
+  {
+    const double lr = radius - arc_width - 4.0;
+    const char *marks[2] = {"L", "H"};
+    for (int i = 0; i < 2; i++) {
+      const double ma = M_PI + (i == 0 ? 0.0 : M_PI);
+      cairo_text_extents_t e2;
+      cairo_text_extents(cr, marks[i], &e2);
+      const double tx = cx + lr * cos(ma) - e2.width / 2.0;
+      const double ty = py + lr * sin(ma) + e2.height / 3.0;
+      draw_halo_text(cr, tx, ty, marks[i], th, HALO_RGBA);
+      cairo_set_source_rgb(cr, LABEL_RGBA);
+      cairo_move_to(cr, tx, ty);
+      cairo_show_text(cr, marks[i]);
+    }
+  }
+
   /* Needle with halo */
   const double nw = fmax(2.0, w * 0.055);
   const double a = M_PI + level * M_PI;
