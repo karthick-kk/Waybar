@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 
 /* Fixed appearance — the 'ampere' theme with the user's loaded overrides
  * (green zone #1DACC6). Baked in per spec: no config surface. */
@@ -51,8 +52,7 @@ void ampere_draw_gauge(cairo_t *cr, int w, int h, double level, const char *labe
   stroke_zone(cr, cx, py, radius, M_PI + 0.87 * M_PI, M_PI + 1.0 * M_PI,
               GAUGE_RED);
 
-  /* Ticks: 11 marks. NOTE: r1/r0 are 4-token macros — never expand one
-   * inside an expression (e.g. `(r1 + 1)`); store into a plain variable. */
+  /* Ticks: 11 marks */
   {
     const double r0v = radius - arc_width - 2;
     const double r1v = radius - arc_width - 6;
@@ -62,7 +62,7 @@ void ampere_draw_gauge(cairo_t *cr, int w, int h, double level, const char *labe
       const double a = M_PI + f * M_PI;
       const double ra = major ? r0v - 1 : r0v;
       const double rb = r1v + 1;
-      cairo_set_source_rgb(cr, 0.8118, 0.8118, 0.8118); /* TICK_RGBA */
+      cairo_set_source_rgb(cr, TICK_RGBA);
       cairo_set_line_width(cr, major ? 1.6 : 1.0);
       cairo_move_to(cr, cx + ra * cos(a), py + ra * sin(a));
       cairo_line_to(cr, cx + rb * cos(a), py + rb * sin(a));

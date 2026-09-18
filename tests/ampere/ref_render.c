@@ -1,4 +1,6 @@
 #include <cairo.h>
+#include <stdio.h>
+
 #include "modules/ampere/renderer.h"
 
 /* Renders CPU/MEM/thermo at fixed levels to PNGs for visual QA against the
