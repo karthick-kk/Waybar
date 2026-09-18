@@ -20,9 +20,9 @@ std::string readFile(const std::string& path) {
 bool readIntFile(const std::string& path, long& out) {
   std::string s = readFile(path);
   if (s.empty()) return false;
-  out = std::stol(s.substr(0, s.find_first_not_of("0123456789-") == std::string::npos
-                            ? s.size()
-                            : s.find_first_not_of("0123456789-")));
+  const auto end = s.find_first_not_of("0123456789-");
+  if (end == 0) return false;  // no leading numeric run (e.g. "N/A") -> would throw
+  out = std::stol(s.substr(0, end == std::string::npos ? s.size() : end));
   return true;
 }
 
@@ -135,16 +135,25 @@ void Sampler::resolveSensor() {
     if (readFile(chosen + "_max").size() > 1) tempMaxPath_ = chosen + "_max";
     return;
   }
-  // thermal zone fallback
+  // thermal zone fallback: prefer a zone of type "TCPU" (case-insensitive),
+  // else the first readable thermal_zoneN
+  std::string firstZone;
   for (int z = 0; z < 64; z++) {
     char slot[64];
     std::snprintf(slot, sizeof(slot), "/sys/class/thermal/thermal_zone%d", z);
     long val;
-    if (readIntFile(std::string(slot) + "/temp", val)) {
+    if (!readIntFile(std::string(slot) + "/temp", val)) continue;
+    if (firstZone.empty()) firstZone = slot;
+    std::string type = readFile(std::string(slot) + "/type");
+    while (!type.empty() && (type.back() == '\n' || type.back() == '\r')) type.pop_back();
+    std::string upper;
+    for (char c : type) upper += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (upper == "TCPU") {
       tempInputPath_ = std::string(slot) + "/temp";
       return;
     }
   }
+  if (!firstZone.empty()) tempInputPath_ = firstZone + "/temp";
 }
 
 TempReading Sampler::temp() const {
