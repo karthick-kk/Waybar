@@ -13,6 +13,12 @@ Ampere::Ampere(const std::string& id, const Json::Value& config)
       sampler_(std::make_unique<ampere::Sampler>()) {
   box_.set_name("ampere");
   box_.get_style_context()->add_class("ampere");
+  // Pill chrome is opt-out: "ampere": { "show-pill": false } in the waybar
+  // config drops the class and the #ampere.ampere-pill CSS rule stops applying
+  // (background, border, padding all come from that one rule).
+  if (!config_["show-pill"].isBool() || config_["show-pill"].asBool()) {
+    box_.get_style_context()->add_class("ampere-pill");
+  }
 
   // gtkmm-3 Gtk::DrawingArea has no size-taking ctor — the tree's pattern
   // (AGraph) is default-construct + set_size_request. Sized so the whole pill
