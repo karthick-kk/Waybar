@@ -1,7 +1,9 @@
 #pragma once
 
+#include <gdkmm/pixbuf.h>
 #include <gtkmm/box.h>
 #include <gtkmm/drawingarea.h>
+#include <gtkmm/image.h>
 #include <gtkmm/label.h>
 #include <chrono>
 #include <mutex>
@@ -61,7 +63,8 @@ class KiroUsage : public AModule {
   void publishUi();
 
   Gtk::Box box_;
-  Gtk::Label iconLabel_;
+  Gtk::Image iconImage_;
+  Gtk::Label iconLabel_;  // fallback when the icon PNG is missing
   Gtk::Label percentLabel_;
   Gtk::DrawingArea dial_;
 

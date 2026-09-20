@@ -152,8 +152,21 @@ KiroUsage::KiroUsage(const std::string& id, const Json::Value& config)
   box_.set_name("kiro-usage");
   box_.get_style_context()->add_class("kiro-usage");
 
-  iconLabel_.set_text("K");
-  iconLabel_.get_style_context()->add_class("kiro-letter");
+  // Lobe Icons kiro glyph (lobehub/lobe-icons, dark variant), scaled to the
+  // dial size; falls back to the old "K" letter if the PNG is absent.
+  const std::string iconPath =
+      Glib::build_filename(Glib::get_user_data_dir(), "icons", "waybar", "kiro.png");
+  try {
+    auto pixbuf = Gdk::Pixbuf::create_from_file(iconPath);
+    iconImage_.set(pixbuf->scale_simple(16, 16, Gdk::INTERP_BILINEAR));
+    iconImage_.set_halign(Gtk::ALIGN_CENTER);
+    iconImage_.set_valign(Gtk::ALIGN_CENTER);
+  } catch (const Glib::Error& e) {
+    spdlog::warn("kiro-usage: icon {} unavailable ({}), using letter", iconPath,
+                 std::string(e.what()));
+    iconLabel_.set_text("K");
+    iconLabel_.get_style_context()->add_class("kiro-letter");
+  }
   percentLabel_.set_text("—");
   percentLabel_.get_style_context()->add_class("kiro-percent");
   percentLabel_.set_width_chars(6);
@@ -162,6 +175,7 @@ KiroUsage::KiroUsage(const std::string& id, const Json::Value& config)
   dial_.set_halign(Gtk::ALIGN_CENTER);
   dial_.set_valign(Gtk::ALIGN_CENTER);
 
+  box_.pack_start(iconImage_, false, false, 0);
   box_.pack_start(iconLabel_, false, false, 0);
   box_.pack_start(dial_, false, false, 3);
   box_.pack_start(percentLabel_, false, false, 0);
