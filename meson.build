@@ -183,6 +183,7 @@ src_files = files(
     'src/modules/ampere/ampere.cpp',
     'src/modules/ampere/renderer.c',
     'src/modules/ampere/sampler.cpp',
+    'src/modules/kiro_usage.cpp',
     'src/modules/custom.cpp',
     'src/modules/custom_graph.cpp',
     'src/modules/disk.cpp',

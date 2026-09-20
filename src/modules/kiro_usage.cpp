@@ -1,0 +1,570 @@
+#include "modules/kiro_usage.hpp"
+
+#include <fcntl.h>
+#include <json/json.h>
+#include <spdlog/spdlog.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <map>
+#include <sstream>
+#include <sys/wait.h>
+
+#include "util/command.hpp"
+
+namespace waybar::modules {
+
+namespace {
+
+// Same thresholds/colors as the GNOME extension stylesheet:
+// <50% blue, <80% amber, else red.
+void dialColor(double pct, double& r, double& g, double& b) {
+  if (pct < 50) {
+    r = 96 / 255.0;
+    g = 165 / 255.0;
+    b = 250 / 255.0;  // #60a5fa
+  } else if (pct < 80) {
+    r = 251 / 255.0;
+    g = 191 / 255.0;
+    b = 36 / 255.0;  // #fbbf24
+  } else {
+    r = 185 / 255.0;
+    g = 28 / 255.0;
+    b = 28 / 255.0;  // #b91c1c
+  }
+}
+
+// Kiro's management API region differs from the token's IDC/SSO region
+// (eu-west-1 -> eu-central-1 etc.); without this the DNS lookup fails.
+// Ported 1:1 from the GNOME extension.
+std::string apiRegion(const std::string& region) {
+  static const std::map<std::string, std::string> kMap = {
+      {"us-west-1", "us-east-1"},      {"us-west-2", "us-east-1"},
+      {"us-east-2", "us-east-1"},      {"ap-southeast-1", "us-east-1"},
+      {"ap-southeast-2", "us-east-1"}, {"ap-northeast-1", "us-east-1"},
+      {"ap-south-1", "us-east-1"},     {"eu-west-1", "eu-central-1"},
+      {"eu-west-2", "eu-central-1"},   {"eu-west-3", "eu-central-1"},
+      {"eu-north-1", "eu-central-1"},  {"eu-south-1", "eu-central-1"},
+      {"eu-south-2", "eu-central-1"},  {"eu-central-2", "eu-central-1"},
+  };
+  auto it = kMap.find(region);
+  return it != kMap.end() ? it->second : (region.empty() ? "us-east-1" : region);
+}
+
+std::string urlEncode(const std::string& s) {
+  static const char* kHex = "0123456789ABCDEF";
+  std::string out;
+  for (unsigned char c : s) {
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += static_cast<char>(c);
+    } else {
+      out += '%';
+      out += kHex[c >> 4];
+      out += kHex[c & 15];
+    }
+  }
+  return out;
+}
+
+// Escape a string for embedding inside a curl-config double-quoted value.
+std::string curlConfigEscape(const std::string& s) {
+  std::string out;
+  for (char c : s) {
+    if (c == '"' || c == '\\') out += '\\';
+    out += c;
+  }
+  return out;
+}
+
+// "2026-09-18T11:36:51.64485187Z" -> time_point (fractional digits ignored).
+std::optional<std::chrono::system_clock::time_point> parseIso(const std::string& s) {
+  int y = 0, mo = 0, d = 0, h = 0, mi = 0, sec = 0;
+  if (std::sscanf(s.c_str(), "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &sec) < 6)
+    return std::nullopt;
+  std::tm tm{};
+  tm.tm_year = y - 1900;
+  tm.tm_mon = mo - 1;
+  tm.tm_mday = d;
+  tm.tm_hour = h;
+  tm.tm_min = mi;
+  tm.tm_sec = sec;
+  time_t t = timegm(&tm);
+  if (t == static_cast<time_t>(-1)) return std::nullopt;
+  return std::chrono::system_clock::from_time_t(t);
+}
+
+std::string secondsToDate(double epochSeconds) {
+  if (!(epochSeconds > 0)) return {};
+  // Kiro sends seconds; values above 1e12 are already milliseconds.
+  double sec = epochSeconds < 1e12 ? epochSeconds : epochSeconds / 1000.0;
+  std::time_t t = static_cast<std::time_t>(sec);
+  std::tm tm{};
+  gmtime_r(&t, &tm);
+  char buf[16];
+  std::strftime(buf, sizeof buf, "%Y-%m-%d", &tm);
+  return buf;
+}
+
+std::string clockTime() {
+  std::time_t t = std::time(nullptr);
+  std::tm tm{};
+  localtime_r(&t, &tm);
+  char buf[16];
+  std::strftime(buf, sizeof buf, "%H:%M:%S", &tm);
+  return buf;
+}
+
+std::string xmlEscape(const std::string& s) {
+  std::string out;
+  for (char c : s) {
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      default: out += c;
+    }
+  }
+  return out;
+}
+
+std::string fmtCredits(double v) {
+  // Trim trailing zeros like the extension's Number formatting (6.34 not 6.340)
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%.2f", v);
+  std::string s(buf);
+  if (s.find('.') != std::string::npos) {
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+  }
+  return s;
+}
+
+}  // namespace
+
+KiroUsage::KiroUsage(const std::string& id, const Json::Value& config)
+    : AModule(config, "kiro-usage", id, /*enable_click=*/true) {
+  box_.set_name("kiro-usage");
+  box_.get_style_context()->add_class("kiro-usage");
+
+  iconLabel_.set_text("K");
+  iconLabel_.get_style_context()->add_class("kiro-letter");
+  percentLabel_.set_text("—");
+  percentLabel_.get_style_context()->add_class("kiro-percent");
+  percentLabel_.set_width_chars(6);
+  percentLabel_.set_xalign(0.0);
+  dial_.set_size_request(16, 16);
+  dial_.set_halign(Gtk::ALIGN_CENTER);
+  dial_.set_valign(Gtk::ALIGN_CENTER);
+
+  box_.pack_start(iconLabel_, false, false, 0);
+  box_.pack_start(dial_, false, false, 3);
+  box_.pack_start(percentLabel_, false, false, 0);
+  event_box_.add(box_);
+
+  dial_.signal_draw().connect(
+      [this](const Cairo::RefPtr<Cairo::Context>& cr) -> bool { return onDraw(cr); });
+  box_.set_tooltip_markup("Kiro Usage");
+
+  interval_ = std::chrono::seconds(config_["interval"].isNumeric() ? config_["interval"].asInt64()
+                                                                   : std::chrono::seconds(300).count());
+  if (interval_ < std::chrono::seconds(10)) interval_ = std::chrono::seconds(10);
+  if (config_["gateway-url"].isString()) gatewayUrl_ = config_["gateway-url"].asString();
+  if (config_["gateway-api-key"].isString()) gatewayKey_ = config_["gateway-api-key"].asString();
+
+  // sleep_for returns early on wake_up(), so a click restarts the cycle
+  // immediately instead of queued behind the remaining wait.
+  thread_ = [this] {
+    for (;;) {
+      fetchUsage();
+      dp.emit();
+      thread_.sleep_for(interval_);
+    }
+  };
+}
+
+auto KiroUsage::doAction(const std::string& name) -> void {
+  // Clicking re-checks usage immediately (in addition to any user on-click).
+  if (name == "on-click") thread_.wake_up();
+  AModule::doAction(name);
+}
+
+// ---------------------------------------------------------------- fetch ----
+
+bool KiroUsage::fetchUsage() {
+  std::optional<Usage> usage;
+  if (!gatewayUrl_.empty()) usage = fetchViaGateway();
+  if (!usage) usage = requestUsage(true);
+  std::lock_guard<std::mutex> lock(mutex_);
+  lastFetchFailed_ = !usage.has_value();
+  if (usage) {
+    usage_ = std::move(usage);
+    lastUpdated_ = clockTime();
+  } else if (lastUpdated_.empty()) {
+    lastUpdated_ = "error";
+  }
+  return usage_.has_value();
+}
+
+std::optional<KiroUsage::Usage> KiroUsage::fetchViaGateway() {
+  std::string url = gatewayUrl_;
+  while (!url.empty() && url.back() == '/') url.pop_back();
+  url += "/usage";
+  std::ostringstream cfg;
+  cfg << "url = \"" << curlConfigEscape(url) << "\"\n";
+  if (!gatewayKey_.empty())
+    cfg << "header = \"Authorization: Bearer " << curlConfigEscape(gatewayKey_) << "\"\n";
+  auto body = runCurl(cfg.str());
+  if (!body) return std::nullopt;
+  Json::Value json;
+  std::string err;
+  Json::CharReaderBuilder rb;
+  std::istringstream is(*body);
+  if (!Json::parseFromStream(rb, is, &json, &err)) return std::nullopt;
+  Usage u;
+  u.total = json.get("total", 0.0).asDouble();
+  u.used = json.get("used", 0.0).asDouble();
+  u.percentage = json.get("percentage", u.total > 0 ? (u.used / u.total) * 100 : 0).asDouble();
+  if (json.get("reset_date", "").isString()) u.resetDate = json["reset_date"].asString();
+  if (json.get("plan_name", "").isString()) u.planName = json["plan_name"].asString();
+  if (json.get("overages", "").isString()) u.overages = json["overages"].asString();
+  return u;
+}
+
+std::optional<KiroUsage::Token> KiroUsage::readToken() {
+  const std::string db =
+      Glib::build_filename(Glib::get_user_data_dir(), "kiro-cli", "data.sqlite3");
+  if (!Glib::file_test(db, Glib::FILE_TEST_EXISTS)) return std::nullopt;
+  // Same keys/priority as the extension: ODIC (idc) first, then social (desktop).
+  for (const auto& [key, idc] : {std::pair{"kirocli:odic:token", true},
+                                 {"kirocli:social:token", false}}) {
+    auto raw = runCmd({"sqlite3", "-json", db,
+                       std::string("SELECT value FROM auth_kv WHERE key = '") + key + "'"});
+    if (!raw || raw->empty()) continue;
+    Json::Value rows, tokenJson;
+    std::string err;
+    Json::CharReaderBuilder rb;
+    {
+      std::istringstream is(*raw);
+      if (!Json::parseFromStream(rb, is, &rows, &err) || !rows.isArray() || rows.empty())
+        continue;
+    }
+    {
+      std::istringstream is(rows[0u].get("value", "").asString());
+      if (!Json::parseFromStream(rb, is, &tokenJson, &err)) continue;
+    }
+    Token t;
+    t.access = tokenJson.get("access_token", "").asString();
+    t.refresh = tokenJson.get("refresh_token", "").asString();
+    if (t.access.empty() || t.refresh.empty()) continue;
+    t.region = tokenJson.get("region", "us-east-1").asString();
+    t.idc = idc;
+    if (auto exp = parseIso(tokenJson.get("expires_at", "").asString()))
+      t.expires = *exp;
+    else
+      t.expires = std::chrono::system_clock::now() + std::chrono::hours(1);
+    if (idc) {
+      // ODIC needs the client credentials from the device-registration row.
+      auto regRaw = runCmd({"sqlite3", "-json", db,
+                            "SELECT value FROM auth_kv WHERE key = "
+                            "'kirocli:odic:device-registration'"});
+      if (regRaw && !regRaw->empty()) {
+        Json::Value regRows, reg;
+        std::istringstream is1(*regRaw);
+        if (Json::parseFromStream(rb, is1, &regRows, &err) && regRows.isArray() &&
+            !regRows.empty()) {
+          std::istringstream is2(regRows[0u].get("value", "").asString());
+          if (Json::parseFromStream(rb, is2, &reg, &err)) {
+            t.clientId = reg.get("client_id", "").asString();
+            t.clientSecret = reg.get("client_secret", "").asString();
+          }
+        }
+      }
+    }
+    return t;
+  }
+  return std::nullopt;
+}
+
+std::optional<KiroUsage::Token> KiroUsage::refreshToken(const Token& token) {
+  std::string url, body;
+  if (token.idc) {
+    url = "https://oidc." + token.region + ".amazonaws.com/token";
+    body = "{\"clientId\":\"" + curlConfigEscape(token.clientId) +
+           "\",\"clientSecret\":\"" + curlConfigEscape(token.clientSecret) +
+           "\",\"refreshToken\":\"" + curlConfigEscape(token.refresh) +
+           "\",\"grantType\":\"refresh_token\"}";
+  } else {
+    url = "https://prod." + token.region + ".auth.desktop.kiro.dev/refreshToken";
+    body = "{\"refreshToken\":\"" + curlConfigEscape(token.refresh) + "\"}";
+  }
+  std::ostringstream cfg;
+  cfg << "url = \"" << curlConfigEscape(url) << "\"\n"
+      << "request = POST\n"
+      << "header = \"Content-Type: application/json\"\n"
+      << "data = \"" << curlConfigEscape(body) << "\"\n";
+  auto resp = runCurl(cfg.str());
+  if (!resp) return std::nullopt;
+  Json::Value json;
+  std::string err;
+  Json::CharReaderBuilder rb;
+  std::istringstream is(*resp);
+  if (!Json::parseFromStream(rb, is, &json, &err)) return std::nullopt;
+  std::string access = json.get("accessToken", "").asString();
+  if (access.empty()) return std::nullopt;
+  Token fresh = token;
+  fresh.access = access;
+  if (!token.idc && json.get("refreshToken", "").isString())
+    fresh.refresh = json["refreshToken"].asString();
+  long expiresIn = json.get("expiresIn", 3600).asInt64();
+  fresh.expires = std::chrono::system_clock::now() + std::chrono::seconds(expiresIn) -
+                  std::chrono::minutes(5);
+  if (json.get("profileArn", "").isString()) fresh.profileArn = json["profileArn"].asString();
+  return fresh;
+}
+
+std::optional<std::string> KiroUsage::resolveProfileArn(Token& token) {
+  if (!token.profileArn.empty()) return token.profileArn;
+  std::ostringstream cfg;
+  cfg << "url = \"https://management." + apiRegion(token.region) +
+         ".kiro.dev/List-Available-Profiles\"\n"
+      << "request = POST\n"
+      << "header = \"Content-Type: application/json\"\n"
+      << "header = \"Authorization: Bearer " << curlConfigEscape(token.access) << "\"\n"
+      << "data = \"{}\"\n";
+  auto resp = runCurl(cfg.str());
+  if (!resp) return std::nullopt;
+  Json::Value json;
+  std::string err;
+  Json::CharReaderBuilder rb;
+  std::istringstream is(*resp);
+  if (!Json::parseFromStream(rb, is, &json, &err)) return std::nullopt;
+  for (const auto& p : json.get("profiles", Json::arrayValue)) {
+    if (p.get("arn", "").isString()) {
+      token.profileArn = p["arn"].asString();
+      return token.profileArn;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<KiroUsage::Usage> KiroUsage::requestUsage(bool allowRefresh) {
+  // Expired (or no token yet): (re)load from kiro-cli, refresh if needed.
+  Token token = token_;
+  if (!haveToken_ || std::chrono::system_clock::now() >= token.expires) {
+    auto fresh = readToken();
+    if (!fresh) return std::nullopt;
+    token = *fresh;
+    if (std::chrono::system_clock::now() >= token.expires) {
+      auto refreshed = refreshToken(token);
+      if (!refreshed) return std::nullopt;
+      token = *refreshed;
+    }
+  }
+  auto arn = resolveProfileArn(token);
+  if (!arn) {
+    spdlog::warn("kiro-usage: could not resolve profile ARN for region {}", token.region);
+    return std::nullopt;
+  }
+  std::ostringstream cfg;
+  cfg << "url = \"https://management." + apiRegion(token.region) + ".kiro.dev/Get-Usage-Limits"
+      << "?profileArn=" << urlEncode(*arn) << "&origin=KIRO_CLI&resourceType=CREDIT"
+      << "&isEmailRequired=false\"\n"
+      << "header = \"Authorization: Bearer " << curlConfigEscape(token.access) << "\"\n";
+  auto resp = runCurl(cfg.str());
+  if (resp) {
+    Json::Value json;
+    std::string err;
+    Json::CharReaderBuilder rb;
+    std::istringstream is(*resp);
+    if (Json::parseFromStream(rb, is, &json, &err)) {
+      const Json::Value* bucket = nullptr;
+      Json::Value list = json.get("usageBreakdownList", Json::arrayValue);
+      if (list.isArray()) {
+        for (const auto& b : list) {
+          if (b.get("resourceType", "").asString() == "CREDIT") {
+            bucket = &b;
+            break;
+          }
+        }
+        if (!bucket && !list.empty()) bucket = &list[0u];
+      }
+      if (bucket) {
+        Usage u;
+        u.used = bucket->get("currentUsageWithPrecision", bucket->get("currentUsage", 0)).asDouble();
+        u.total = bucket->get("usageLimitWithPrecision", bucket->get("usageLimit", 0)).asDouble();
+        u.percentage = u.total > 0 ? (u.used / u.total) * 100 : 0;
+        if (bucket->get("nextDateReset", 0).isNumeric()) {
+          auto d = secondsToDate((*bucket)["nextDateReset"].asDouble());
+          if (!d.empty()) u.resetDate = d;
+        }
+        std::string plan =
+            json.get("subscriptionInfo", Json::objectValue).get("subscriptionTitle", "").asString();
+        if (!plan.empty()) u.planName = plan;
+        double overages = bucket->get("currentOveragesWithPrecision",
+                                      bucket->get("currentOverages", 0))
+                              .asDouble();
+        if (overages > 0) u.overages = fmtCredits(overages);
+        token_ = token;
+        haveToken_ = true;
+        return u;
+      }
+    }
+  }
+  // curl -f makes 4xx exit nonzero (resp == nullopt). On 401/403-class failure
+  // (or a stale token), refresh once and retry — mirrors the extension.
+  if (allowRefresh && !resp) {
+    auto refreshed = refreshToken(token);
+    if (refreshed) {
+      token_ = *refreshed;
+      haveToken_ = true;
+      return requestUsage(false);
+    }
+  }
+  return std::nullopt;
+}
+
+// ------------------------------------------------------- process helpers ----
+
+std::optional<std::string> KiroUsage::runCmd(const std::vector<std::string>& argv) {
+  int fd[2];
+  if (pipe2(fd, O_CLOEXEC) != 0) return std::nullopt;
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(fd[0]);
+    close(fd[1]);
+    return std::nullopt;
+  }
+  if (pid == 0) {
+    close(fd[0]);
+    dup2(fd[1], STDOUT_FILENO);
+    close(fd[1]);
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      dup2(devnull, STDERR_FILENO);
+      close(devnull);
+    }
+    std::vector<char*> args;
+    for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+    args.push_back(nullptr);
+    execvp(args[0], args.data());
+    _exit(127);
+  }
+  close(fd[1]);
+  std::string out;
+  char buf[4096];
+  ssize_t n;
+  while ((n = read(fd[0], buf, sizeof buf)) > 0) out.append(buf, n);
+  close(fd[0]);
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return std::nullopt;
+  return out;
+}
+
+std::optional<std::string> KiroUsage::runCurl(const std::string& curlConfig) {
+  // Token/secret-bearing config goes through a 0600 temp file (never argv),
+  // read by curl via -K. -f makes any HTTP error a nonzero exit.
+  char tmpl[] = "/tmp/waybar-kiro-XXXXXX";
+  int fd = mkstemp(tmpl);
+  if (fd < 0) return std::nullopt;
+  std::string full = "silent\nshow-error\nmax-time = 10\nfail\n" + curlConfig;
+  ssize_t written = write(fd, full.data(), full.size());
+  close(fd);
+  if (written != static_cast<ssize_t>(full.size())) {
+    unlink(tmpl);
+    return std::nullopt;
+  }
+  auto out = runCmd({"curl", "-K", tmpl});
+  unlink(tmpl);
+  return out;
+}
+
+// ------------------------------------------------------------- rendering ----
+
+bool KiroUsage::onDraw(const Cairo::RefPtr<Cairo::Context>& cr) {
+  double pct = 0.0;
+  bool ok = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (usage_) {
+      pct = usage_->percentage;
+      ok = true;
+    }
+  }
+  const int w = dial_.get_allocated_width();
+  const int h = dial_.get_allocated_height();
+  const double cx = w / 2.0;
+  const double cy = h / 2.0;
+  const double lw = 2.5;
+  const double r = std::min(w, h) / 2.0 - lw / 2.0 - 0.5;
+  if (r <= 0) return true;
+
+  cr->set_line_cap(Cairo::LINE_CAP_ROUND);
+  // Track ring
+  cr->set_line_width(lw);
+  cr->set_source_rgba(1, 1, 1, 0.18);
+  cr->arc(cx, cy, r, 0, 2 * M_PI);
+  cr->stroke();
+  // Value arc from 12 o'clock clockwise, colored by threshold
+  if (ok && pct > 0) {
+    double frac = std::clamp(pct, 0.0, 100.0) / 100.0;
+    double ang = frac * 2 * M_PI;
+    // A full ring at 100% would close with round caps overlapping; cap just short.
+    if (ang > 2 * M_PI - 0.02) ang = 2 * M_PI - 0.02;
+    double rr, gg, bb;
+    dialColor(pct, rr, gg, bb);
+    cr->set_source_rgb(rr, gg, bb);
+    cr->arc(cx, cy, r, -M_PI / 2.0, -M_PI / 2.0 + ang);
+    cr->stroke();
+  }
+  return true;
+}
+
+void KiroUsage::publishUi() {
+  std::optional<Usage> usage;
+  bool failed = false;
+  std::string updated;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    usage = usage_;
+    failed = lastFetchFailed_;
+    updated = lastUpdated_;
+  }
+  if (usage) {
+    char buf[24];
+    std::snprintf(buf, sizeof buf, "%.1f%%", usage->percentage);
+    percentLabel_.set_text(buf);
+    // Tooltip: same rows as the GNOME extension's popup menu.
+    char pbuf[16];
+    std::snprintf(pbuf, sizeof pbuf, "%.1f%%", usage->percentage);
+    std::ostringstream tip;
+    tip << "<b>Kiro Usage</b>\nCredits: " << fmtCredits(usage->used) << " / "
+        << fmtCredits(usage->total) << " (" << pbuf << ")\n";
+    if (usage->planName) tip << "Plan: " << xmlEscape(*usage->planName) << "\n";
+    tip << "Resets: " << (usage->resetDate ? xmlEscape(*usage->resetDate) : "—") << "\n";
+    tip << "Overages: " << (usage->overages ? xmlEscape(*usage->overages) : "—") << "\n";
+    if (!updated.empty()) tip << "<span size='small' foreground='#94a3b8'>Last updated: "
+                              << xmlEscape(updated) << "</span>";
+    box_.set_tooltip_markup(tip.str());
+  } else {
+    percentLabel_.set_text(failed ? "!" : "—");
+    box_.set_tooltip_markup(
+        "<b>Kiro Usage</b>\n<span size='small' foreground='#94a3b8'>Last updated: "
+        + xmlEscape(updated.empty() ? "never" : updated) + "</span>");
+  }
+  dial_.queue_draw();
+}
+
+auto KiroUsage::update() -> void {
+  publishUi();
+  AModule::update();
+}
+
+}  // namespace waybar::modules
