@@ -22,24 +22,6 @@ namespace waybar::modules {
 
 namespace {
 
-// Same thresholds/colors as the GNOME extension stylesheet:
-// <50% blue, <80% amber, else red.
-void dialColor(double pct, double& r, double& g, double& b) {
-  if (pct < 50) {
-    r = 96 / 255.0;
-    g = 165 / 255.0;
-    b = 250 / 255.0;  // #60a5fa
-  } else if (pct < 80) {
-    r = 251 / 255.0;
-    g = 191 / 255.0;
-    b = 36 / 255.0;  // #fbbf24
-  } else {
-    r = 185 / 255.0;
-    g = 28 / 255.0;
-    b = 28 / 255.0;  // #b91c1c
-  }
-}
-
 // Kiro's management API region differs from the token's IDC/SSO region
 // (eu-west-1 -> eu-central-1 etc.); without this the DNS lookup fails.
 // Ported 1:1 from the GNOME extension.
@@ -171,18 +153,11 @@ KiroUsage::KiroUsage(const std::string& id, const Json::Value& config)
   percentLabel_.get_style_context()->add_class("kiro-percent");
   percentLabel_.set_width_chars(6);
   percentLabel_.set_xalign(0.0);
-  dial_.set_size_request(16, 16);
-  dial_.set_halign(Gtk::ALIGN_CENTER);
-  dial_.set_valign(Gtk::ALIGN_CENTER);
-
   box_.pack_start(iconImage_, false, false, 0);
   box_.pack_start(iconLabel_, false, false, 0);
-  box_.pack_start(dial_, false, false, 3);
   box_.pack_start(percentLabel_, false, false, 0);
   event_box_.add(box_);
 
-  dial_.signal_draw().connect(
-      [this](const Cairo::RefPtr<Cairo::Context>& cr) -> bool { return onDraw(cr); });
   box_.set_tooltip_markup("Kiro Usage");
 
   interval_ = std::chrono::seconds(config_["interval"].isNumeric() ? config_["interval"].asInt64()
@@ -502,45 +477,6 @@ std::optional<std::string> KiroUsage::runCurl(const std::string& curlConfig) {
 
 // ------------------------------------------------------------- rendering ----
 
-bool KiroUsage::onDraw(const Cairo::RefPtr<Cairo::Context>& cr) {
-  double pct = 0.0;
-  bool ok = false;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (usage_) {
-      pct = usage_->percentage;
-      ok = true;
-    }
-  }
-  const int w = dial_.get_allocated_width();
-  const int h = dial_.get_allocated_height();
-  const double cx = w / 2.0;
-  const double cy = h / 2.0;
-  const double lw = 2.5;
-  const double r = std::min(w, h) / 2.0 - lw / 2.0 - 0.5;
-  if (r <= 0) return true;
-
-  cr->set_line_cap(Cairo::LINE_CAP_ROUND);
-  // Track ring
-  cr->set_line_width(lw);
-  cr->set_source_rgba(1, 1, 1, 0.18);
-  cr->arc(cx, cy, r, 0, 2 * M_PI);
-  cr->stroke();
-  // Value arc from 12 o'clock clockwise, colored by threshold
-  if (ok && pct > 0) {
-    double frac = std::clamp(pct, 0.0, 100.0) / 100.0;
-    double ang = frac * 2 * M_PI;
-    // A full ring at 100% would close with round caps overlapping; cap just short.
-    if (ang > 2 * M_PI - 0.02) ang = 2 * M_PI - 0.02;
-    double rr, gg, bb;
-    dialColor(pct, rr, gg, bb);
-    cr->set_source_rgb(rr, gg, bb);
-    cr->arc(cx, cy, r, -M_PI / 2.0, -M_PI / 2.0 + ang);
-    cr->stroke();
-  }
-  return true;
-}
-
 void KiroUsage::publishUi() {
   std::optional<Usage> usage;
   bool failed = false;
@@ -573,7 +509,6 @@ void KiroUsage::publishUi() {
         "<b>Kiro Usage</b>\n<span size='small' foreground='#94a3b8'>Last updated: "
         + xmlEscape(updated.empty() ? "never" : updated) + "</span>");
   }
-  dial_.queue_draw();
 }
 
 auto KiroUsage::update() -> void {

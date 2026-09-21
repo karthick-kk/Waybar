@@ -16,7 +16,7 @@
 
 namespace waybar::modules {
 
-// Kiro credits usage widget: "K <circular dial> <used %>", tooltip mirrors the
+// Kiro credits usage widget: "<kiro icon> <used %>", tooltip mirrors the
 // GNOME extension's popup (credits, plan, reset date, overages, last update).
 // Data pipeline ported from kiro-usage-gnomeextension/extension.js:
 // kiro-cli's sqlite auth token -> OIDC refresh when expired -> Kiro management
@@ -59,14 +59,12 @@ class KiroUsage : public AModule {
   std::optional<std::string> runCurl(const std::string& curlConfig);  // config via 0600 temp file
   std::optional<std::string> runCmd(const std::vector<std::string>& argv);
 
-  bool onDraw(const Cairo::RefPtr<Cairo::Context>& cr);
   void publishUi();
 
   Gtk::Box box_;
   Gtk::Image iconImage_;
   Gtk::Label iconLabel_;  // fallback when the icon PNG is missing
   Gtk::Label percentLabel_;
-  Gtk::DrawingArea dial_;
 
   util::SleeperThread thread_;
   std::chrono::seconds interval_;
