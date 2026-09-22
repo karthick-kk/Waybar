@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -13,8 +14,11 @@
 #include <cstdlib>
 #include <ctime>
 #include <map>
+#include <regex>
 #include <sstream>
+#include <sys/select.h>
 #include <sys/wait.h>
+#include <csignal>
 
 #include "util/command.hpp"
 
@@ -163,6 +167,12 @@ KiroUsage::KiroUsage(const std::string& id, const Json::Value& config)
   interval_ = std::chrono::seconds(config_["interval"].isNumeric() ? config_["interval"].asInt64()
                                                                    : std::chrono::seconds(300).count());
   if (interval_ < std::chrono::seconds(10)) interval_ = std::chrono::seconds(10);
+  // While every fetch fails (typically a stale kiro-cli token at boot), retry
+  // much sooner so the widget self-heals as soon as the token is usable again.
+  failInterval_ = std::chrono::seconds(
+      config_["interval-fail"].isNumeric() ? config_["interval-fail"].asInt64() : 60);
+  if (failInterval_ < std::chrono::seconds(15)) failInterval_ = std::chrono::seconds(15);
+  if (failInterval_ > interval_) failInterval_ = interval_;
   if (config_["gateway-url"].isString()) gatewayUrl_ = config_["gateway-url"].asString();
   if (config_["gateway-api-key"].isString()) gatewayKey_ = config_["gateway-api-key"].asString();
 
@@ -170,9 +180,9 @@ KiroUsage::KiroUsage(const std::string& id, const Json::Value& config)
   // immediately instead of queued behind the remaining wait.
   thread_ = [this] {
     for (;;) {
-      fetchUsage();
+      const bool ok = fetchUsage();
       dp.emit();
-      thread_.sleep_for(interval_);
+      thread_.sleep_for(ok ? interval_ : failInterval_);
     }
   };
 }
@@ -189,6 +199,10 @@ bool KiroUsage::fetchUsage() {
   std::optional<Usage> usage;
   if (!gatewayUrl_.empty()) usage = fetchViaGateway();
   if (!usage) usage = requestUsage(true);
+  // Last resort (same as the GNOME extension): run kiro-cli's own /usage.
+  // This also refreshes kiro-cli's token DB as a side effect, so the next
+  // cycle's API path usually succeeds on its own — that is the self-heal.
+  if (!usage) usage = fetchViaKiroCli();
   std::lock_guard<std::mutex> lock(mutex_);
   lastFetchFailed_ = !usage.has_value();
   if (usage) {
@@ -222,6 +236,85 @@ std::optional<KiroUsage::Usage> KiroUsage::fetchViaGateway() {
   if (json.get("reset_date", "").isString()) u.resetDate = json["reset_date"].asString();
   if (json.get("plan_name", "").isString()) u.planName = json["plan_name"].asString();
   if (json.get("overages", "").isString()) u.overages = json["overages"].asString();
+  return u;
+}
+
+std::optional<KiroUsage::Usage> KiroUsage::fetchViaKiroCli() {
+  // kiro-cli prints a TUI-ish /usage report; it can be slow (auth refresh +
+  // model list), so bound it well beyond the curl/sqlite default.
+  auto out = runCmd({"kiro-cli", "chat", "--no-interactive", "/usage"}, 45);
+  if (!out) return std::nullopt;
+  return parseCliOutput(*out);
+}
+
+// Strip ANSI: CSI sequences (\x1b[...final-byte) and OSC (\x1b]...BEL).
+static std::string stripAnsi(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == 0x1b && i + 1 < s.size()) {
+      if (s[i + 1] == '[') {
+        size_t j = i + 2;
+        for (; j < s.size(); ++j) {
+          char c = s[j];
+          if (isalpha(c)) break;
+        }
+        if (j < s.size()) i = j;  // drop the whole sequence
+      } else if (s[i + 1] == ']') {
+        size_t j = s.find('\x07', i + 2);
+        if (j != std::string::npos) i = j;
+        else break;
+      }
+    } else {
+      out += s[i];
+    }
+  }
+  return out;
+}
+
+static std::string trim(const std::string& s) {
+  size_t b = s.find_first_not_of(" \t");
+  if (b == std::string::npos) return "";
+  size_t e = s.find_last_not_of(" \t");
+  return s.substr(b, e - b + 1);
+}
+
+// Parse the (ANSI-free) `kiro-cli chat /usage` report. Real output shape:
+//   Estimated Usage | resets on 2026-10-01 | KIRO PRO
+//   Credits (1020.78 of 1000 covered in plan)
+//   <bar> 102.1%
+std::optional<KiroUsage::Usage> KiroUsage::parseCliOutput(const std::string& rawOutput) {
+  Usage u;
+  bool gotCredits = false;
+  static const std::regex creditsRe(
+      "Credits\\s*\\(([0-9]+(?:\\.[0-9]+)?)\\s+of\\s+([0-9]+(?:\\.[0-9]+)?)\\s+covered");
+  static const std::regex resetRe("resets on (\\d{4}-\\d{2}-\\d{2})");
+  static const std::regex overRe("Overages:\\s*(.+)");
+  std::istringstream lines(stripAnsi(rawOutput));
+  std::string line;
+  while (std::getline(lines, line)) {
+    std::smatch m;
+    if (std::regex_search(line, m, creditsRe)) {
+      u.used = std::stod(m[1].str());
+      u.total = std::stod(m[2].str());
+      gotCredits = true;
+    }
+    if (std::regex_search(line, m, resetRe)) u.resetDate = m[1].str();
+    if (std::regex_search(line, m, overRe)) {
+      std::string v = trim(m[1].str());
+      if (!v.empty()) u.overages = v;
+    }
+    if (line.find("Estimated Usage") != std::string::npos) {
+      // "Estimated Usage | resets on YYYY-MM-DD | PLAN"
+      size_t second = line.find('|', line.find('|') + 1);
+      if (second != std::string::npos) {
+        std::string plan = trim(line.substr(second + 1));
+        if (!plan.empty()) u.planName = plan;
+      }
+    }
+  }
+  if (!gotCredits) return std::nullopt;
+  u.percentage = u.total > 0 ? (u.used / u.total) * 100 : 0;
   return u;
 }
 
@@ -420,7 +513,8 @@ std::optional<KiroUsage::Usage> KiroUsage::requestUsage(bool allowRefresh) {
 
 // ------------------------------------------------------- process helpers ----
 
-std::optional<std::string> KiroUsage::runCmd(const std::vector<std::string>& argv) {
+std::optional<std::string> KiroUsage::runCmd(const std::vector<std::string>& argv,
+                                             int timeoutSec) {
   int fd[2];
   if (pipe2(fd, O_CLOEXEC) != 0) return std::nullopt;
   pid_t pid = fork();
@@ -445,14 +539,50 @@ std::optional<std::string> KiroUsage::runCmd(const std::vector<std::string>& arg
     _exit(127);
   }
   close(fd[1]);
+  // Bounded read: a hung child (e.g. kiro-cli waiting on a login prompt) must
+  // never wedge the worker thread.
   std::string out;
   char buf[4096];
-  ssize_t n;
-  while ((n = read(fd[0], buf, sizeof buf)) > 0) out.append(buf, n);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSec);
+  bool timedOut = false;
+  while (true) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      timedOut = true;
+      break;
+    }
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(fd[0], &set);
+    struct timeval tv;
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                              std::chrono::steady_clock::now());
+    tv.tv_sec = remaining.count() / 1000;
+    tv.tv_usec = (remaining.count() % 1000) * 1000;
+    int sel = select(fd[0] + 1, &set, nullptr, nullptr, &tv);
+    if (sel < 0) {
+      if (errno == EINTR) continue;
+      timedOut = true;
+      break;
+    }
+    if (sel == 0) {  // timed out in select
+      timedOut = true;
+      break;
+    }
+    ssize_t n = read(fd[0], buf, sizeof buf);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;  // EOF
+    out.append(buf, n);
+  }
+  if (timedOut) kill(pid, SIGKILL);
   close(fd[0]);
   int status = 0;
   while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
   }
+  if (timedOut) return std::nullopt;
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return std::nullopt;
   return out;
 }

@@ -48,8 +48,10 @@ class KiroUsage : public AModule {
     std::chrono::system_clock::time_point expires{};
   };
 
-  bool fetchUsage();  // full pipeline, publishes to UI state
+  bool fetchUsage();                       // full pipeline, publishes to UI state
   std::optional<Usage> fetchViaGateway();  // optional "gateway-url" path
+  std::optional<Usage> fetchViaKiroCli();  // `kiro-cli chat /usage` parse (also refreshes the token DB)
+  std::optional<Usage> parseCliOutput(const std::string& rawOutput);
   std::optional<Token> readToken();
   std::optional<Token> refreshToken(const Token& token);
   std::optional<std::string> resolveProfileArn(Token& token);
@@ -57,7 +59,7 @@ class KiroUsage : public AModule {
 
   // Process helpers (worker-thread only; all synchronous, all bounded).
   std::optional<std::string> runCurl(const std::string& curlConfig);  // config via 0600 temp file
-  std::optional<std::string> runCmd(const std::vector<std::string>& argv);
+  std::optional<std::string> runCmd(const std::vector<std::string>& argv, int timeoutSec = 10);
 
   void publishUi();
 
@@ -68,6 +70,7 @@ class KiroUsage : public AModule {
 
   util::SleeperThread thread_;
   std::chrono::seconds interval_;
+  std::chrono::seconds failInterval_;  // shorter cadence while the fetch is failing
   std::string gatewayUrl_;
   std::string gatewayKey_;
 
