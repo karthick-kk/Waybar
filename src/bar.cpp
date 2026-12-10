@@ -10,6 +10,7 @@
 #include "client.hpp"
 #include "factory.hpp"
 #include "group.hpp"
+#include "modules/launcher_menu.hpp"
 #include "util/enum.hpp"
 #include "util/hosts_check.hpp"
 #include "util/kill_signal.hpp"
@@ -17,9 +18,10 @@
 #ifdef HAVE_SWAY
 #include "modules/sway/bar.hpp"
 #endif
-#ifdef HAVE_BAR_BLUR
+
 #include <gtk/gtk.h>
 
+#ifdef HAVE_BAR_BLUR
 #include "ext-background-effect-v1-client-protocol.h"
 #endif
 
@@ -374,6 +376,9 @@ waybar::Bar::Bar(struct waybar_output* w_output, const Json::Value& w_config)
   }
 
   setupWidgets();
+  buildRightClickMenu();
+  window.add_events(Gdk::BUTTON_PRESS_MASK);
+  window.signal_button_press_event().connect(sigc::mem_fun(*this, &Bar::onButtonPress));
   window.show_all();
 
   // The first update of every module, in one source: a dispatcher emit per module before the
@@ -426,6 +431,10 @@ waybar::Bar::~Bar() {
     background_effect_surface_ = nullptr;
   }
 #endif
+  if (menu_ != nullptr) {
+    g_object_unref(menu_);
+    menu_ = nullptr;
+  }
 }
 
 void waybar::Bar::setMode(const std::string& mode) {
@@ -843,6 +852,39 @@ auto waybar::Bar::setupWidgets() -> void {
   for (auto const& module : modules_right_) {
     right_.pack_end(*module, module->expandEnabled(), module->expandEnabled());
   }
+}
+
+void waybar::Bar::buildRightClickMenu() {
+  const Json::Value& rcm = config["right-click-menu"];
+  if (!rcm.isArray()) {
+    return;  // not configured — no menu, no handler
+  }
+  // parseLauncherMenu expects {"items": [...]}; wrap the inline array.
+  Json::Value wrapped(Json::objectValue);
+  wrapped["items"] = rcm;
+  std::vector<waybar::modules::LauncherItem> items;
+  try {
+    items = waybar::modules::parseLauncherMenu(wrapped.toStyledString());
+  } catch (const std::exception& e) {
+    spdlog::warn("right-click-menu: {} (no menu will be shown)", e.what());
+    return;
+  }
+  if (menu_ != nullptr) {
+    g_object_unref(menu_);
+    menu_ = nullptr;
+  }
+  menu_ = G_OBJECT(gtk_menu_new());  // floating
+  waybar::modules::buildMenuTree(GTK_WIDGET(menu_), items);
+  g_object_ref_sink(menu_);  // sink the floating ref; ~Bar unrefs
+}
+
+bool waybar::Bar::onButtonPress(GdkEventButton* e) {
+  if (e->button == 3 && menu_ != nullptr) {
+    gtk_widget_show_all(GTK_WIDGET(menu_));
+    gtk_menu_popup_at_pointer(GTK_MENU(menu_), reinterpret_cast<GdkEvent*>(e));
+    return true;  // consume
+  }
+  return false;  // propagate (left/middle, or no menu configured)
 }
 
 void waybar::Bar::onConfigure(GdkEventConfigure* ev) {

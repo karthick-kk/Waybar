@@ -14,6 +14,7 @@
 
 #include "AModule.hpp"
 #include "group.hpp"
+#include "modules/launcher_menu.hpp"
 #include "util/kill_signal.hpp"
 #include "xdg-output-unstable-v1-client-protocol.h"
 
@@ -140,6 +141,11 @@ class Bar : public sigc::trackable {
   /* Copy initial set of modes to allow customization */
   bar_mode_map configured_modes = PRESET_MODES;
   std::string last_mode_{MODE_DEFAULT};
+
+  /* Ref-sunk GtkMenu for the top-level right-click-menu, or null. */
+  GObject* menu_ = nullptr;
+  void buildRightClickMenu();
+  bool onButtonPress(GdkEventButton* e);
 
   struct bar_margins margins_;
   uint32_t width_, height_;

@@ -75,6 +75,7 @@
 #endif
 #include "modules/ampere/ampere.hpp"
 #include "modules/kiro_usage.hpp"
+#include "modules/launcher.hpp"
 #include "modules/idle_inhibitor.hpp"
 #if defined(HAVE_MEMORY_LINUX) || defined(HAVE_MEMORY_BSD)
 #include "modules/memory.hpp"
@@ -323,6 +324,9 @@ waybar::AModule* waybar::Factory::makeModule(const std::string& name,
     }
     if (ref == "kiro-usage") {
       return new waybar::modules::KiroUsage(id, config_[name]);
+    }
+    if (ref == "launcher") {
+      return new waybar::modules::Launcher(id, config_[name]);
     }
 #if defined(HAVE_MEMORY_LINUX) || defined(HAVE_MEMORY_BSD)
     if (ref == "memory") {
