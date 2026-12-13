@@ -247,6 +247,7 @@ KiroUsage::KiroUsage(const std::string& id, const Json::Value& config)
   if (failInterval_ > interval_) failInterval_ = interval_;
   if (config_["gateway-url"].isString()) gatewayUrl_ = config_["gateway-url"].asString();
   if (config_["gateway-api-key"].isString()) gatewayKey_ = config_["gateway-api-key"].asString();
+  if (config_["profile-name"].isString()) profileNameOverride_ = config_["profile-name"].asString();
 
   // sleep_for returns early on wake_up(), so a click restarts the cycle
   // immediately instead of queued behind the remaining wait.
@@ -482,8 +483,24 @@ std::optional<KiroUsage::Token> KiroUsage::refreshToken(const Token& token) {
   return fresh;
 }
 
+std::optional<std::pair<std::string, std::string>> KiroUsage::activeKiroProfile() {
+  auto out = runCmd({"kiro-cli", "whoami", "--format", "json"}, 10);
+  if (!out) return std::nullopt;
+  auto arn = parseWhoamiOutput(*out);
+  if (!arn) return std::nullopt;
+  // Profile name = the non-empty line immediately before the arn line.
+  std::string name;
+  std::istringstream lines(*out);
+  std::string line, prev;
+  while (std::getline(lines, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (!line.empty() && line.rfind("arn:", 0) == 0) { name = prev; break; }
+    if (!line.empty()) prev = line;
+  }
+  return std::make_pair(name, *arn);
+}
+
 std::optional<std::string> KiroUsage::resolveProfileArn(Token& token) {
-  if (!token.profileArn.empty()) return token.profileArn;
   std::ostringstream cfg;
   cfg << "url = \"https://management." + apiRegion(token.region) +
          ".kiro.dev/List-Available-Profiles\"\n"
@@ -498,13 +515,33 @@ std::optional<std::string> KiroUsage::resolveProfileArn(Token& token) {
   Json::CharReaderBuilder rb;
   std::istringstream is(*resp);
   if (!Json::parseFromStream(rb, is, &json, &err)) return std::nullopt;
-  for (const auto& p : json.get("profiles", Json::arrayValue)) {
-    if (p.get("arn", "").isString()) {
-      token.profileArn = p["arn"].asString();
-      return token.profileArn;
+  const Json::Value profiles = json.get("profiles", Json::arrayValue);
+
+  auto active = activeKiroProfile();
+
+  // Warn once per fetch if a configured override matches nothing, then let
+  // selectProfileArn fall through the active/first rules.
+  std::string overrideName = profileNameOverride_;
+  if (!overrideName.empty()) {
+    bool matched = false;
+    for (const auto& p : profiles) {
+      if (p.get("profileName", "").asString() == overrideName ||
+          p.get("arn", "").asString() == overrideName) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      spdlog::warn("kiro-usage: profile-name '{}' matches no profile; using active/first",
+                   overrideName);
+      overrideName.clear();  // fall through to active/first instead of returning nullopt
     }
   }
-  return std::nullopt;
+
+  auto arn = selectProfileArn(profiles, overrideName, active);
+  if (!arn) return std::nullopt;
+  token.profileArn = *arn;  // harmless cache; selection no longer short-circuits on it
+  return arn;
 }
 
 std::optional<KiroUsage::Usage> KiroUsage::requestUsage(bool allowRefresh) {

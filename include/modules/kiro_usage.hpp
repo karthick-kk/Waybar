@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "AModule.hpp"
@@ -55,6 +56,7 @@ class KiroUsage : public AModule {
   std::optional<Token> readToken();
   std::optional<Token> refreshToken(const Token& token);
   std::optional<std::string> resolveProfileArn(Token& token);
+  std::optional<std::pair<std::string, std::string>> activeKiroProfile();  // {name, arn}
   std::optional<Usage> requestUsage(bool allowRefresh);
 
   // Process helpers (worker-thread only; all synchronous, all bounded).
@@ -74,6 +76,7 @@ class KiroUsage : public AModule {
   std::chrono::seconds failInterval_;  // shorter cadence while the fetch is failing
   std::string gatewayUrl_;
   std::string gatewayKey_;
+  std::string profileNameOverride_;  // "profile-name" config option
 
   // Worker-thread only (never touched by the GUI):
   Token token_;
