@@ -159,6 +159,49 @@ std::optional<std::string> parseWhoamiOutput(const std::string& raw) {
   return std::nullopt;
 }
 
+// Pick which profile the module queries: an explicit config override (by
+// profile name or ARN) wins, then the profile kiro-cli reports as active
+// (ARN first, then name), then the first profile — preserving the old
+// single-profile behavior. `active` is {name, arn} from `kiro-cli whoami`.
+// Pure, so the unit tests link the real production definition (see
+// test/kiro_usage_internal.hpp).
+std::optional<std::string> selectProfileArn(
+    const Json::Value& profiles, const std::string& overrideName,
+    const std::optional<std::pair<std::string, std::string>>& active) {
+  if (!profiles.isArray() || profiles.size() == 0) return std::nullopt;
+  auto arnOf = [](const Json::Value& obj) { return obj.get("arn", "").asString(); };
+
+  if (!overrideName.empty()) {
+    for (const auto& p : profiles) {
+      if (p.get("profileName", "").asString() == overrideName || arnOf(p) == overrideName) {
+        std::string arn = arnOf(p);
+        if (!arn.empty()) return arn;
+      }
+    }
+    // No match: fall through so the active/first-profile rules still apply.
+  }
+
+  if (active) {
+    if (!active->second.empty()) {
+      for (const auto& p : profiles) {
+        if (arnOf(p) == active->second) return active->second;
+      }
+    }
+    if (!active->first.empty()) {
+      for (const auto& p : profiles) {
+        if (p.get("profileName", "").asString() == active->first) {
+          std::string arn = arnOf(p);
+          if (!arn.empty()) return arn;
+        }
+      }
+    }
+  }
+
+  std::string first = arnOf(profiles[0u]);
+  if (!first.empty()) return first;
+  return std::nullopt;
+}
+
 KiroUsage::KiroUsage(const std::string& id, const Json::Value& config)
     : AModule(config, "kiro-usage", id, /*enable_click=*/true) {
   box_.set_name("kiro-usage");
