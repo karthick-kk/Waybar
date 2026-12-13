@@ -62,11 +62,12 @@ class KiroUsage : public AModule {
   std::optional<std::string> runCmd(const std::vector<std::string>& argv, int timeoutSec = 10);
 
   void publishUi();
+  bool onDrawBar(const Cairo::RefPtr<Cairo::Context>& cr);
 
   Gtk::Box box_;
   Gtk::Image iconImage_;
   Gtk::Label iconLabel_;  // fallback when the icon PNG is missing
-  Gtk::Label percentLabel_;
+  Gtk::DrawingArea bar_;  // credits pill, painted in onDrawBar
 
   util::SleeperThread thread_;
   std::chrono::seconds interval_;
@@ -83,6 +84,7 @@ class KiroUsage : public AModule {
   std::optional<Usage> usage_;
   bool lastFetchFailed_ = false;
   std::string lastUpdated_;  // "never" / "error" / HH:MM:SS
+  double drawnPct_ = -1;     // pill fill for onDrawBar; -1 = unknown/failed
 };
 
 }  // namespace waybar::modules
