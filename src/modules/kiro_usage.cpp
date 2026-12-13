@@ -23,6 +23,12 @@
 
 #include "util/command.hpp"
 
+// The test seam: the unit tests link these two definitions, so including its
+// declarations here makes declaration/definition drift a compile error instead
+// of a link error. Relative path on purpose — test/ is not on the main
+// include path.
+#include "../../test/kiro_usage_internal.hpp"
+
 namespace waybar::modules {
 
 namespace {

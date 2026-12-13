@@ -109,3 +109,12 @@ TEST_CASE("select: single-profile list returns that profile for any active", "[k
 TEST_CASE("select: empty profile list yields nullopt", "[kiro][select]") {
   CHECK_FALSE(selectProfileArn(Json::Value(Json::arrayValue), "", std::nullopt).has_value());
 }
+
+TEST_CASE("select: active ARN not in list, active name in list matches by name", "[kiro][select]") {
+  auto r = selectProfileArn(twoProfiles(), "",
+                            std::make_optional(std::make_pair(
+                                std::string("Ericsson-Global"),
+                                std::string("arn:aws:codewhisperer:eu-central-1:999:profile/OTHER"))));
+  REQUIRE(r.has_value());
+  CHECK(*r == "arn:aws:codewhisperer:eu-central-1:177603749556:profile/PRUXXENWUPMN");
+}
