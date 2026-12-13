@@ -26,6 +26,9 @@ test_src = files(
     '../../src/util/command_line_stream.cpp',
     'launcher_menu.cpp',
     '../../src/modules/launcher_menu.cpp',
+    'kiro_usage.cpp',
+    '../../src/modules/kiro_usage.cpp',
+    '../../src/AModule.cpp',
 )
 
 test_src += files('regex_collection.cpp', '../../src/util/regex_collection.cpp')

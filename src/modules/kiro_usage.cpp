@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cairo.h>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -133,6 +134,31 @@ std::string fmtCredits(double v) {
 
 }  // namespace
 
+// Parse `kiro-cli whoami --format json` output: a leading JSON identity line,
+// then a "Profile:" block whose last non-empty line is the profile ARN.
+// Pure, so the unit tests link the real production definition (see
+// test/kiro_usage_internal.hpp).
+std::optional<std::string> parseWhoamiOutput(const std::string& raw) {
+  std::vector<std::string> lines;
+  std::istringstream in(raw);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();  // CRLF output
+    lines.push_back(line);
+  }
+  auto it = std::find(lines.begin(), lines.end(), "Profile:");
+  if (it == lines.end()) return std::nullopt;
+  // Last non-empty line of the block (the block runs to end of output).
+  for (auto b = lines.end(); b != lines.begin();) {
+    --b;
+    if (!b->empty()) {
+      if (b->rfind("arn:", 0) == 0) return *b;
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
 KiroUsage::KiroUsage(const std::string& id, const Json::Value& config)
     : AModule(config, "kiro-usage", id, /*enable_click=*/true) {
   box_.set_name("kiro-usage");
@@ -153,13 +179,16 @@ KiroUsage::KiroUsage(const std::string& id, const Json::Value& config)
     iconLabel_.set_text("K");
     iconLabel_.get_style_context()->add_class("kiro-letter");
   }
-  percentLabel_.set_text("—");
-  percentLabel_.get_style_context()->add_class("kiro-percent");
-  percentLabel_.set_width_chars(6);
-  percentLabel_.set_xalign(0.0);
+  // Credits pill: solid rounded track + fill (reference style), colour by
+  // usage level. Drawn, not glyphs, so it reads as one continuous bar.
   box_.pack_start(iconImage_, false, false, 0);
   box_.pack_start(iconLabel_, false, false, 0);
-  box_.pack_start(percentLabel_, false, false, 0);
+  bar_.set_size_request(56, 12);
+  bar_.set_halign(Gtk::ALIGN_CENTER);
+  bar_.set_valign(Gtk::ALIGN_CENTER);
+  bar_.signal_draw().connect(
+      sigc::mem_fun(*this, &KiroUsage::onDrawBar));
+  box_.pack_start(bar_, false, false, 0);
   event_box_.add(box_);
 
   box_.set_tooltip_markup("Kiro Usage");
@@ -609,18 +638,15 @@ std::optional<std::string> KiroUsage::runCurl(const std::string& curlConfig) {
 
 void KiroUsage::publishUi() {
   std::optional<Usage> usage;
-  bool failed = false;
   std::string updated;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     usage = usage_;
-    failed = lastFetchFailed_;
     updated = lastUpdated_;
   }
   if (usage) {
-    char buf[24];
-    std::snprintf(buf, sizeof buf, "%.1f%%", usage->percentage);
-    percentLabel_.set_text(buf);
+    drawnPct_ = usage->percentage;
+    bar_.queue_draw();
     // Tooltip: same rows as the GNOME extension's popup menu.
     char pbuf[16];
     std::snprintf(pbuf, sizeof pbuf, "%.1f%%", usage->percentage);
@@ -634,11 +660,63 @@ void KiroUsage::publishUi() {
                               << xmlEscape(updated) << "</span>";
     box_.set_tooltip_markup(tip.str());
   } else {
-    percentLabel_.set_text(failed ? "!" : "—");
+    drawnPct_ = -1;  // empty track
+    bar_.queue_draw();
     box_.set_tooltip_markup(
         "<b>Kiro Usage</b>\n<span size='small' foreground='#94a3b8'>Last updated: "
         + xmlEscape(updated.empty() ? "never" : updated) + "</span>");
   }
+}
+
+// Solid rounded pill (reference style): dim track + coloured fill, hue
+// tracks usage level. Main-thread only, like everything GTK in here.
+auto KiroUsage::onDrawBar(const Cairo::RefPtr<Cairo::Context>& cr) -> bool {
+  const auto alloc = bar_.get_allocation();
+  const double w = alloc.get_width(), h = alloc.get_height();
+  if (w <= 2 || h <= 2) return true;
+
+  auto pill = [](const Cairo::RefPtr<Cairo::Context>& cr, double ww, double hh) {
+    const double r = hh / 2.0;
+    cr->arc(ww - r, r, r, -M_PI_2, M_PI_2);
+    cr->arc(r, r, r, M_PI_2, 3 * M_PI_2);
+    cr->close_path();
+  };
+
+  // Track: the extension's .kiro-usage-bar-bg — translucent white rather than
+  // an opaque grey, so it picks up whatever sits behind it exactly like the
+  // GNOME panel does. A 1px hairline inset by half a pixel keeps the stroke
+  // inside the pill's rounded edge instead of straddling it.
+  auto pill_inset = [&pill](const Cairo::RefPtr<Cairo::Context>& cr, double ww, double hh) {
+    cr->save();
+    cr->translate(0.5, 0.5);
+    pill(cr, ww - 1.0, hh - 1.0);
+    cr->restore();
+  };
+
+  cr->set_source_rgba(1.0, 1.0, 1.0, 0.15);
+  pill(cr, w, h);
+  cr->fill();
+
+  cr->set_source_rgba(1.0, 1.0, 1.0, 0.10);
+  cr->set_line_width(1.0);
+  pill_inset(cr, w, h);
+  cr->stroke();
+
+  if (drawnPct_ >= 0) {
+    const double pct = std::min(100.0, drawnPct_);
+    if (pct > 0) {
+      // Same three states, colours and thresholds as the extension's
+      // _updateProgressBar: <50% blue, <80% amber, otherwise red.
+      double r, g, b;
+      if (pct < 50)      { r = 0x60; g = 0xa5; b = 0xfa; }  // #60a5fa
+      else if (pct < 80) { r = 0xfb; g = 0xbf; b = 0x24; }  // #fbbf24
+      else               { r = 0xb9; g = 0x1c; b = 0x1c; }  // #b91c1c
+      cr->set_source_rgb(r / 255.0, g / 255.0, b / 255.0);
+      pill(cr, std::max(h, pct / 100.0 * w), h);  // min width = a round dot
+      cr->fill();
+    }
+  }
+  return true;
 }
 
 auto KiroUsage::update() -> void {
