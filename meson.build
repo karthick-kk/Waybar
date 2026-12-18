@@ -372,7 +372,7 @@ if get_option('niri')
         'src/modules/niri/workspaces.cpp',
         'src/modules/niri/workspace.cpp',
         'src/modules/niri/workspace_strip.cpp',
-        'src/modules/niri/workspace_strip.cpp',
+        'src/modules/niri/appbar.cpp',
     )
     man_files += files(
         'man/waybar-niri-language.5.scd',

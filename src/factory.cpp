@@ -43,7 +43,7 @@
 #ifdef HAVE_NIRI
 #include "modules/niri/language.hpp"
 #include "modules/niri/window.hpp"
-#include "modules/niri/workspace_strip.hpp"
+#include "modules/niri/appbar.hpp"
 #include "modules/niri/workspace_strip.hpp"
 #include "modules/niri/workspaces.hpp"
 #endif
@@ -278,6 +278,9 @@ waybar::AModule* waybar::Factory::makeModule(const std::string& name,
     }
     if (ref == "niri/workspace-strip") {
       return new waybar::modules::niri::WorkspaceStrip(id, bar_, config_[name]);
+    }
+    if (ref == "niri/appbar") {
+      return new waybar::modules::niri::AppBar(id, bar_, config_[name]);
     }
 #endif
 #ifdef HAVE_MANGO
